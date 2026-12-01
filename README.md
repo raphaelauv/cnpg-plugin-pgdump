@@ -499,6 +499,73 @@ multipart uploads of identical bytes; the plugin compares S3-to-S3
 (`UploadOutput` vs `HeadObject`), so backups still succeed, with SHA-256
 as end-to-end guarantee.
 
+### Verify the dump content (`table_hashes`)
+
+The checksums above prove that the stored file is the file `pg_dump` wrote,
+not that the file holds the data of the database (a memory error during the
+dump is checksummed as is). With `table_hashes: "true"`, `pg_dump` runs in
+the snapshot of a `REPEATABLE READ` transaction that meanwhile computes, for
+every table, the row count and an order-independent hash of the rows, stored
+next to the dump as `<key>.tables.json`.
+
+The `verify` command checks that a dump restores: it creates a 1-instance
+Cluster with the image of the source Cluster (same extensions), restores the
+dump into it and deletes it. When the backup has `<key>.tables.json`, it also
+compares every table with these hashes. Run it as a
+Job: the temporary Cluster is owned by the Job, so `ttlSecondsAfterFinished`
+also removes it (and its PVC) if the Job could not clean up.
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pgdump-verify
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pgdump-verify
+rules:
+  - {apiGroups: [postgresql.cnpg.io], resources: [clusters], verbs: [get, create, delete]}
+  - {apiGroups: [""], resources: [secrets], verbs: [get]} # superuser secret of the temporary Cluster
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pgdump-verify
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pgdump-verify}
+subjects: [{kind: ServiceAccount, name: pgdump-verify}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: verify-logical-backup
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: pgdump-verify
+      containers:
+        - name: verify
+          image: ghcr.io/odit-services/cnpg-plugin-pgdump:<tag>
+          args: [verify, --endpoint=$(S3_ENDPOINT), --bucket=team-backups, --source-cluster=my-app-db,
+                 --storage-size=10Gi, --workdir=/work, --key=logical/ns/my-app-db/app/backup.dump]
+          env:
+            - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: JOB_NAME, valueFrom: {fieldRef: {fieldPath: "metadata.labels['batch.kubernetes.io/job-name']"}}}
+            - {name: JOB_UID, valueFrom: {fieldRef: {fieldPath: "metadata.labels['batch.kubernetes.io/controller-uid']"}}}
+            - {name: S3_ENDPOINT, valueFrom: {secretKeyRef: {name: logical-backup-s3, key: endpoint}}}
+            - {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: logical-backup-s3, key: access-key-id}}}
+            - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: logical-backup-s3, key: secret-access-key}}}
+          volumeMounts: [{name: work, mountPath: /work}]
+      volumes: [{name: work, emptyDir: {}}] # holds the downloaded dump
+```
+
+The Job fails when the restore fails, or lists the differing tables when the
+restored data differs from the hashes.
+
 ## Notes
 
 - The sidecar connects to the PostgreSQL instance of its pod: `localhost`, port from `postgresql.parameters.port` or `5432`.

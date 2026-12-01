@@ -3,6 +3,7 @@ package root
 import (
 	"github.com/odit-services/cnpg-plugin-pgdump/cmd/instance"
 	"github.com/odit-services/cnpg-plugin-pgdump/cmd/plugin"
+	"github.com/odit-services/cnpg-plugin-pgdump/cmd/verify"
 	"github.com/spf13/cobra"
 )
 
@@ -14,5 +15,6 @@ func New(version string) *cobra.Command {
 	}
 	root.AddCommand(plugin.New(version))
 	root.AddCommand(instance.New(version))
+	root.AddCommand(verify.New())
 	return root
 }

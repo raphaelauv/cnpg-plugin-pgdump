@@ -55,6 +55,7 @@ type BackupConfig struct {
 	BucketSecret          SecretKeyRef
 	BackupUser            string
 	SkipInaccessible      bool
+	TableHashes           bool
 }
 
 type SecretKeyRef struct {
@@ -108,6 +109,14 @@ func ParseBackupConfig(parameters map[string]string, defaults Config) (BackupCon
 		}
 		skipInaccessible = parsed
 	}
+	tableHashes := false
+	if value := parameters["table_hashes"]; value != "" {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return BackupConfig{}, errInvalidParameter("table_hashes", value)
+		}
+		tableHashes = parsed
+	}
 
 	cfg := BackupConfig{
 		TargetType:            withDefault(parameters["target_type"], DefaultTargetType),
@@ -124,6 +133,7 @@ func ParseBackupConfig(parameters map[string]string, defaults Config) (BackupCon
 		BucketSecret:          secretRef(parameters, "bucket_secret", "bucket"),
 		BackupUser:            withDefault(parameters["backup_user"], DefaultBackupUser),
 		SkipInaccessible:      skipInaccessible,
+		TableHashes:           tableHashes,
 	}
 
 	if cfg.TargetType != DefaultTargetType {

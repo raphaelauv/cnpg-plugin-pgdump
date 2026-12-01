@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -25,7 +26,9 @@ type Connection struct {
 type DumpExecutor interface {
 	ServerMajor(ctx context.Context, conn Connection) (string, error)
 	ListDatabases(ctx context.Context, conn Connection, skipInaccessible bool) ([]string, error)
-	Dump(ctx context.Context, conn Connection, database, backupID, workDir string) (string, int64, error)
+	Dump(
+		ctx context.Context, conn Connection, database, backupID, workDir string, hashTables bool,
+	) (string, int64, map[string]TableHash, error)
 }
 
 type PGDumpExecutor struct {
@@ -92,11 +95,15 @@ func (e *PGDumpExecutor) ListDatabases(ctx context.Context, conn Connection, ski
 }
 
 func openPostgres(ctx context.Context, conn Connection) (*sql.DB, error) {
+	return openPostgresDatabase(ctx, conn, postgresDatabase)
+}
+
+func openPostgresDatabase(ctx context.Context, conn Connection, database string) (*sql.DB, error) {
 	dsn := url.URL{
 		Scheme: postgresScheme,
 		User:   url.UserPassword(conn.User, conn.Password),
 		Host:   fmt.Sprintf("%s:%d", conn.Host, conn.Port),
-		Path:   postgresDatabase,
+		Path:   database,
 	}
 	query := dsn.Query()
 	query.Set("sslmode", "disable")
@@ -113,11 +120,13 @@ func openPostgres(ctx context.Context, conn Connection) (*sql.DB, error) {
 	return db, nil
 }
 
+// Dump runs pg_dump of database into workDir. With hashTables, pg_dump runs in the snapshot of a REPEATABLE READ
+// transaction that hashes every table meanwhile: the hashes describe exactly the dumped data.
 func (e *PGDumpExecutor) Dump(
-	ctx context.Context, conn Connection, database, backupID, workDir string,
-) (string, int64, error) {
+	ctx context.Context, conn Connection, database, backupID, workDir string, hashTables bool,
+) (string, int64, map[string]TableHash, error) {
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, e.Timeout)
@@ -127,31 +136,63 @@ func (e *PGDumpExecutor) Dump(
 	path := filepath.Join(workDir, fileName)
 	binary, err := e.binaryForConnection(ctx, conn)
 	if err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
 
-	cmd := exec.CommandContext(ctx, binary,
+	args := []string{
 		"-Fc",
 		"-h", conn.Host,
 		"-p", fmt.Sprintf("%d", conn.Port),
 		"-U", conn.User,
 		"-d", database,
 		"-f", path,
-	)
-	cmd.Env = append(os.Environ(), "PGPASSWORD="+conn.Password)
+	}
+	var tx *sql.Tx
+	if hashTables {
+		db, err := openPostgresDatabase(ctx, conn, database)
+		if err != nil {
+			return "", 0, nil, err
+		}
+		defer func() { _ = db.Close() }()
+		if tx, err = db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}); err != nil {
+			return "", 0, nil, err
+		}
+		defer func() { _ = tx.Rollback() }() // after pg_dump: it must import the snapshot while tx is open
+		var snapshot string
+		if err := tx.QueryRowContext(ctx, "SELECT pg_export_snapshot()").Scan(&snapshot); err != nil {
+			return "", 0, nil, err
+		}
+		args = append(args, "--snapshot="+snapshot)
+	}
 
-	output, err := cmd.CombinedOutput()
-	if err != nil {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+conn.Password)
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		return "", 0, nil, err
+	}
+	var hashes map[string]TableHash
+	var hashErr error
+	if tx != nil {
+		hashes, hashErr = ComputeTableHashes(ctx, tx)
+	}
+	if err := cmd.Wait(); err != nil {
 		_ = os.Remove(path)
-		return "", 0, fmt.Errorf("pg_dump failed for database %s: %w: %s", database, err, strings.TrimSpace(string(output)))
+		return "", 0, nil, fmt.Errorf("pg_dump failed for database %s: %w: %s",
+			database, err, strings.TrimSpace(output.String()))
+	}
+	if hashErr != nil {
+		_ = os.Remove(path)
+		return "", 0, nil, fmt.Errorf("hash tables of database %s: %w", database, hashErr)
 	}
 
 	stat, err := os.Stat(path)
 	if err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
 
-	return path, stat.Size(), nil
+	return path, stat.Size(), hashes, nil
 }
 
 func (e *PGDumpExecutor) binaryForConnection(ctx context.Context, conn Connection) (string, error) {

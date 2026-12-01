@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -79,7 +80,8 @@ func (r *Runner) Run(
 	}
 
 	for _, database := range databases {
-		localPath, size, err := r.Executor.Dump(ctx, conn, database, id, r.AppConfig.WorkDir)
+		localPath, size, hashes, err := r.Executor.Dump(ctx, conn, database, id, r.AppConfig.WorkDir,
+			backupConfig.TableHashes)
 		if err != nil {
 			return result, err
 		}
@@ -90,6 +92,11 @@ func (r *Runner) Run(
 		_ = os.Remove(localPath)
 		if err != nil {
 			return result, err
+		}
+		if hashes != nil {
+			if err := uploadTablesFile(ctx, uploader, localPath+TablesSuffix, TablesKey(key), database, hashes); err != nil {
+				return result, err
+			}
 		}
 		if uploadedSize == 0 {
 			uploadedSize = size
@@ -231,4 +238,20 @@ func BackupID(backup cnpgv1.Backup, now time.Time) string {
 		name = "manual"
 	}
 	return name + "-" + stamp
+}
+
+// uploadTablesFile stores the per-table hashes of a dump next to it, to verify a restore of the dump later.
+func uploadTablesFile(
+	ctx context.Context, uploader Uploader, localPath, key, database string, hashes map[string]TableHash,
+) error {
+	body, err := json.MarshalIndent(TablesFile{Database: database, Tables: hashes}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(localPath, body, 0o600); err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(localPath) }()
+	_, err = uploader.Upload(ctx, localPath, key)
+	return err
 }

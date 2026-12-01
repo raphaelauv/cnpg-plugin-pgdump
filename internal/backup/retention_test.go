@@ -71,3 +71,16 @@ func TestApplyRetentionDeletesOrphanSidecars(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyRetentionDeletesTablesFiles(t *testing.T) {
+	old := "logical/ns/cluster/app/backup-20200101T000000Z.dump"
+	uploader := &fakeUploader{objects: []Object{
+		{Key: old}, {Key: SidecarKey(old)}, {Key: TablesKey(old)}, {Key: SidecarKey(TablesKey(old))},
+	}}
+	if err := ApplyRetention(context.Background(), uploader, "logical/", 30, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(uploader.deleted) != 4 {
+		t.Fatalf("deleted %v", uploader.deleted)
+	}
+}

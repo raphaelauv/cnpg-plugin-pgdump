@@ -18,6 +18,10 @@ func ApplyRetention(ctx context.Context, uploader Uploader, prefix string, reten
 	}
 
 	cutoff := now.AddDate(0, 0, -retentionDays)
+	listed := map[string]bool{}
+	for _, object := range objects {
+		listed[object.Key] = true
+	}
 	toDelete := map[string]struct{}{}
 	for _, object := range objects {
 		dumpKey := object.Key
@@ -37,6 +41,11 @@ func ApplyRetention(ctx context.Context, uploader Uploader, prefix string, reten
 		}
 		toDelete[dumpKey] = struct{}{}
 		toDelete[SidecarKey(dumpKey)] = struct{}{}
+		for _, key := range []string{TablesKey(dumpKey), SidecarKey(TablesKey(dumpKey))} {
+			if listed[key] {
+				toDelete[key] = struct{}{}
+			}
+		}
 	}
 
 	for key := range toDelete {
